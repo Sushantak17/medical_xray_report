@@ -1,0 +1,27 @@
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.env/
+
+# Data (large, not for GitHub)
+data/
+notebooks/data/
+datasets/
+*.zip
+*.tar
+*.tar.gz
+
+# Model weights (large)
+models/
+
+# Jupyter notebook junk
+.ipynb_checkpoints/
+
+# OS-specific files
+.DS_Store
+Thumbs.db
