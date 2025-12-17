@@ -20,12 +20,13 @@ def get_device():
 
 
 def train(
-    model_save_dir="models/xray_t5",
+    model_save_dir="../models/xray_t5_findings_20ep",
     batch_size=4,
-    max_text_length=128,
-    num_epochs=1,
-    lr=1e-4,
+    max_text_length=256,
+    num_epochs=20,
+    lr=3e-5,               # smaller LR for end-to-end training
     log_every=50,
+    resume_model=None, 
 ):
     os.makedirs(model_save_dir, exist_ok=True)
 
@@ -33,60 +34,87 @@ def train(
     device = get_device()
     print("Using device:", device)
 
-    # 2. Dataset (Hugging Face, local cache)
+    # 2. Dataset & train/val split
     hf_dataset = load_dataset(
         "ykumards/open-i",
         split="train",
         cache_dir="data/openi_cache",
     )
 
+    split_dataset = hf_dataset.train_test_split(
+        test_size=0.2,
+        seed=42,
+    )
+    hf_train = split_dataset["train"]
+    hf_val = split_dataset["test"]
+
+    print(f"Train samples: {len(hf_train)}, Val samples: {len(hf_val)}")
+
     # 3. Tokenizer
     tokenizer = T5Tokenizer.from_pretrained("t5-small")
 
-    # 4. Our PyTorch dataset
-    xray_dataset = XRayReportDataset(
-        hf_dataset=hf_dataset,
+    # 4. Datasets
+    train_dataset = XRayReportDataset(
+        hf_dataset=hf_train,
         tokenizer=tokenizer,
         max_text_length=max_text_length,
     )
 
-    # 5. DataLoader
-    dataloader = DataLoader(
-        xray_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=0,   # set >0 if you want faster loading
+    val_dataset = XRayReportDataset(
+        hf_dataset=hf_val,
+        tokenizer=tokenizer,
+        max_text_length=max_text_length,
     )
 
-    # 6. Model
-    model = XRayReportGenerator(
-        image_feature_dim=512,
-        text_model_name="t5-small",
-        pretrained_cnn=False,
-        freeze_cnn=False,
-        freeze_t5_encoder=False,
-    ).to(device)
+    # 5. DataLoaders
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    # 6. Model: END-TO-END TRAINING (CNN NOT FROZEN)
+    if resume_model is not None:
+        print("Resuming training from loaded checkpoint...")
+        model = resume_model
+    else:
+        print("Starting new training...")
+        model = XRayReportGenerator(
+            image_feature_dim=512,
+            text_model_name="t5-small",
+            pretrained_cnn=True,
+            freeze_cnn=False,
+            freeze_t5_encoder=False,
+        ).to(device)
 
     # 7. Optimizer
     optimizer = AdamW(model.parameters(), lr=lr)
 
-    # 8. Training loop
+    # 8. Training loop with validation
     global_step = 0
-    model.train()
+    best_val_loss = float("inf")
 
     for epoch in range(num_epochs):
         print(f"\n===== Epoch {epoch + 1}/{num_epochs} =====")
         running_loss = 0.0
 
-        for batch_idx, batch in enumerate(dataloader):
-            pixel_values = batch["pixel_values"].to(device)      # [B, 3, 224, 224]
-            labels = batch["labels"].to(device)                  # [B, seq_len]
+        # --- TRAIN ---
+        model.train()
+        for batch_idx, batch in enumerate(train_loader):
+            pixel_values = batch["pixel_values"].to(device)
+            labels = batch["labels"].to(device)
 
             optimizer.zero_grad()
-
             outputs = model(pixel_values=pixel_values, labels=labels)
             loss = outputs.loss
-
             loss.backward()
             optimizer.step()
 
@@ -95,22 +123,49 @@ def train(
 
             if global_step % log_every == 0:
                 avg_loss = running_loss / log_every
-                print(f"Step {global_step}, avg loss: {avg_loss:.4f}")
+                print(f"Step {global_step}, train avg loss: {avg_loss:.4f}")
                 running_loss = 0.0
 
-        # Save checkpoint at the end of each epoch
+        # --- VALIDATION ---
+        model.eval()
+        val_loss_total = 0.0
+        val_steps = 0
+
+        with torch.no_grad():
+            for batch in val_loader:
+                pixel_values = batch["pixel_values"].to(device)
+                labels = batch["labels"].to(device)
+
+                outputs = model(pixel_values=pixel_values, labels=labels)
+                loss = outputs.loss
+
+                val_loss_total += loss.item()
+                val_steps += 1
+
+        avg_val_loss = val_loss_total / max(val_steps, 1)
+        print(f"Epoch {epoch + 1} validation loss: {avg_val_loss:.4f}")
+
+        # Save epoch checkpoint
         epoch_path = os.path.join(model_save_dir, f"epoch_{epoch + 1}.pt")
         torch.save(
             {
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "epoch": epoch + 1,
+                "val_loss": avg_val_loss,
             },
             epoch_path,
         )
         print(f"Saved checkpoint to {epoch_path}")
 
-    # Save final model (for inference)
+        # Save best model
+        if avg_val_loss < best_val_loss:
+            best_val_loss = avg_val_loss
+            best_path = os.path.join(model_save_dir, "best_model.pt")
+            torch.save(model.state_dict(), best_path)
+            print(f"New best model saved to {best_path} (val_loss={best_val_loss:.4f})")
+
+    # Save final model
     final_path = os.path.join(model_save_dir, "final_model.pt")
     torch.save(model.state_dict(), final_path)
     print(f"\nTraining done. Final model saved to {final_path}")
